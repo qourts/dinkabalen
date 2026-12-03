@@ -1,0 +1,618 @@
+/* Dinkabalen Match Control (qourtsadmin). Signs in with Supabase and records results through admin-only
+   database functions (supabase/dinkabalen-setup.sql in the admin package). The browser holds only the
+   publishable key; every write is checked in the database against the signed-in admin.
+   Fixtures, standings and playoff teams come from engine.js, the same engine the player portal runs. */
+(() => {
+'use strict';
+
+const C = window.DINKABALEN_CONFIG || {};
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const norm = v => String(v ?? '').toLowerCase();
+const EVENT_ID = 'dinkabalen-2026-dec5';
+
+function show(id) { ['loading', 'signin', 'noaccess', 'app'].forEach(x => { $('#' + x).hidden = x !== id; }); }
+function gate(title, text, { retry = false, signOut = false } = {}) {
+  show('loading'); $('#ldTitle').textContent = title; $('#ldText').textContent = text;
+  $('#ldRetry').hidden = !retry; $('#ldSignOut').hidden = !signOut;
+}
+
+const configured = /^https:\/\/[a-z0-9-]+\.supabase\.co$/.test(C.supabaseUrl || '') && String(C.publishableKey || '').length > 20;
+if (!configured || !window.supabase || !window.DK_ENGINE) {
+  gate('Not set up yet', !window.DK_ENGINE ? 'engine.js is missing. Rebuild the portal with build-player-portal.mjs.'
+    : 'Add the Supabase project URL and publishable key to config.js in the player portal, then reload.');
+  return;
+}
+
+const client = window.supabase.createClient(C.supabaseUrl, C.publishableKey, {
+  auth: { persistSession: true, autoRefreshToken: true, detectSessionInUrl: false, storageKey: 'dinkabalen-qourtsadmin.auth.v1' }
+});
+
+/* ------------------------------------------------------------------ state */
+const S = {
+  session: null, access: null,
+  rows: new Map(),            // match id -> dk_results row
+  teams: new Map(),           // team code -> dk_teams row
+  E: null,                    // engine output for the current rows
+  loadedAt: 0, loadError: null,
+  view: 'courts', slot: null, slotPinned: false,
+  stCat: 'A',
+  ed: null,                   // scoring sheet state
+  activity: null, activityAt: 0,
+};
+const isOwner = () => !!(S.access && S.access.role === 'owner');
+
+/* ------------------------------------------------------------------ engine and format helpers */
+let E = window.DK_ENGINE({ results: {}, roster: {} });
+const TZ = E.TOURNAMENT.timeZone;
+const fmt = o => new Intl.DateTimeFormat('en-US', { timeZone: TZ, ...o });
+const fmtTime = d => fmt({ hour: 'numeric', minute: '2-digit' }).format(d);
+const fmtStamp = d => fmt({ month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' }).format(d);
+const byTime = (a, b) => a.start - b.start || a.court - b.court;
+const STATUS_LABEL = { scheduled: 'Not started', live: 'Live', completed: 'Final', review: 'Needs review' };
+
+function compute() {
+  const results = {}, roster = {};
+  for (const r of S.rows.values()) {
+    const x = { status: r.status };
+    if (r.score_a !== null && r.score_b !== null) x.score = [r.score_a, r.score_b];
+    if (r.teams) x.teams = r.teams;
+    if (r.decision) x.decision = r.decision;
+    results[r.match_id] = x;
+  }
+  for (const t of S.teams.values()) roster[t.code] = { name: t.name || undefined, players: t.players || [] };
+  E = S.E = window.DK_ENGINE({ results, roster });
+  return { results, roster };
+}
+const label = code => { const r = E.rosterOf(code); return r.name || r.players.join(r.players.length > 2 ? ', ' : ' & ') || code; };
+const sideName = (m, i) => { const c = i ? m.b : m.a; return c ? label(c) : E.placeholder(m, i); };
+const mono = code => {
+  if (!code) return '?';
+  const n = E.rosterOf(code).name;
+  if (!n) return code.replace('-', '');
+  const w = n.split(/\s+/).filter(Boolean);
+  return (w.length > 1 ? w[0][0] + w[1][0] : n.slice(0, 2)).toUpperCase();
+};
+const where = m => (m.stage === 'preliminary' ? m.group : `${E.CAT[m.cat].name} ${E.ROUNDS[m.round]}`);
+const statusOf = m => (m.conflict || m.status === 'review' ? 'review' : m.status);
+const isPlayoff = m => m.stage !== 'preliminary';
+
+// Race targets (Player Guide). Used only to ask before saving an unusual final, e.g. a forfeit.
+function ruleOf(m) {
+  if (m.cat === 'R') return { text: 'Rally relay to 10, 20 and 31 · point 31 is sudden death', ok: (w, l) => w === 31 && l <= 30 };
+  if (m.stage === 'bronze' || m.stage === 'championship') return { text: 'Race to 15 · win by 2', ok: (w, l) => w >= 15 && (w === 15 ? l <= 13 : l === w - 2) };
+  return { text: 'Race to 11 · no deuce', ok: (w, l) => w === 11 && l <= 10 };
+}
+
+/* ------------------------------------------------------------------ data */
+let loading = null;
+async function load({ quiet = false } = {}) {
+  if (loading) return loading;
+  loading = (async () => {
+    try {
+      const [r, t] = await Promise.all([client.from('dk_results').select('*'), client.from('dk_teams').select('*')]);
+      if (r.error) throw r.error;
+      if (t.error) throw t.error;
+      S.rows = new Map(r.data.map(x => [x.match_id, x]));
+      S.teams = new Map(t.data.map(x => [x.code, x]));
+      S.loadedAt = Date.now(); S.loadError = null;
+      compute();
+      syncEditor();
+    } catch (e) {
+      S.loadError = e;
+      if (!quiet) toast(friendly(e), 'bad');
+    } finally { loading = null; }
+    renderSync(); renderView();
+  })();
+  return loading;
+}
+let soonTimer = null;
+function refreshSoon() { clearTimeout(soonTimer); soonTimer = setTimeout(() => load({ quiet: true }), 400); }
+
+/* Every saved result and roster change is pushed by the database to signed-in admins; polling covers gaps. */
+let channel = null, rtUp = false, pollTimer = null;
+function startRealtime() {
+  if (channel) return;
+  channel = client.channel('dk-admin')
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'dk_results' }, refreshSoon)
+    .on('postgres_changes', { event: '*', schema: 'public', table: 'dk_teams' }, () => { refreshSoon(); S.activityAt = 0; })
+    .subscribe(status => { const up = status === 'SUBSCRIBED'; if (up && !rtUp) refreshSoon(); rtUp = up; renderSync(); });
+  pollTimer = setInterval(() => { if (!document.hidden) load({ quiet: true }); }, 30000);
+}
+async function stopRealtime() {
+  clearInterval(pollTimer); pollTimer = null; rtUp = false;
+  if (channel) { const c = channel; channel = null; try { await client.removeChannel(c); } catch { /* already gone */ } }
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden && S.access) load({ quiet: true }); });
+
+function friendly(e) {
+  const m = String((e && (e.message || e.error_description)) || e || '');
+  if (m.includes('DK_CONFLICT')) return 'Someone else changed this first. The latest version is loaded: check it and try again.';
+  if (m.includes('DK_REASON_REQUIRED')) return 'Changing a final result needs a reason.';
+  if (m.includes('DK_FORBIDDEN') || (e && e.code === '42501')) return 'This account is not allowed to do that.';
+  if (m.includes('DK_BAD_FINAL')) return 'A final needs two different scores.';
+  if (m.includes('DK_BAD_PLAYERS')) return 'Fill in every player, or leave every player blank.';
+  if (m.includes('DK_BAD_NAME')) return 'Names can be up to 80 characters, without < or >.';
+  if (m.includes('DK_CONFIRM_REQUIRED')) return 'Type RESET and give a reason.';
+  if (/^DK_/.test(m)) return 'The server refused this change (' + m.replace(/\s.*/, '') + ').';
+  if (/fetch|network|Failed|timeout|abort/i.test(m)) return 'No connection to the score server. Check the internet and try again.';
+  return m || 'Something went wrong. Try again.';
+}
+
+/* ------------------------------------------------------------------ sign in / access */
+async function enter(session) {
+  S.session = session;
+  gate('Connecting…', 'Checking your admin access.');
+  const { data, error } = await client.rpc('dk_my_access_v1');
+  if (error) { gate('Score server unavailable', friendly(error), { retry: true, signOut: true }); return; }
+  if (!data) { show('noaccess'); return; }
+  S.access = data;
+  $('#whoName').textContent = data.email || '';
+  $('#whoRole').textContent = data.role === 'owner' ? 'Owner' : 'Scorer';
+  $('#actClear').hidden = !isOwner();
+  show('app');
+  startRealtime();
+  await load();
+}
+async function signOut() {
+  await stopRealtime();
+  try { await client.auth.signOut(); } catch { /* the local session is cleared either way */ }
+  S.session = S.access = null; S.rows.clear(); S.teams.clear(); S.activity = null;
+  if ($('#scorer').open) $('#scorer').close();
+  $('#siPassword').value = '';
+  show('signin');
+}
+$('#signinForm').addEventListener('submit', async e => {
+  e.preventDefault();
+  const email = $('#siEmail').value.trim(), password = $('#siPassword').value, err = $('#siError');
+  err.hidden = true;
+  if (!email || !password) { err.textContent = 'Enter your email and password.'; err.hidden = false; return; }
+  $('#siSubmit').disabled = true;
+  try {
+    const { data, error } = await client.auth.signInWithPassword({ email, password });
+    if (error) { err.textContent = /invalid/i.test(error.message) ? 'Wrong email or password.' : friendly(error); err.hidden = false; return; }
+    $('#siPassword').value = '';
+    await enter(data.session);
+  } finally { $('#siSubmit').disabled = false; }
+});
+$('#signOut').addEventListener('click', signOut);
+$('#naSignOut').addEventListener('click', signOut);
+$('#ldSignOut').addEventListener('click', signOut);
+$('#ldRetry').addEventListener('click', boot);
+client.auth.onAuthStateChange((event, session) => {
+  if (event === 'SIGNED_OUT' && S.access) { S.access = null; stopRealtime(); show('signin'); }
+  else if (session) S.session = session;
+});
+
+/* ------------------------------------------------------------------ chrome */
+$('#eventLine').textContent = `${E.TOURNAMENT.dateLabel.replace(/^\w+, /, '')} · ${E.TOURNAMENT.venue}`;
+$$('#tabs button').forEach(b => b.addEventListener('click', () => setView(b.dataset.view)));
+function setView(v) {
+  S.view = v;
+  $$('#tabs button').forEach(b => b.classList.toggle('active', b.dataset.view === v));
+  $$('.view').forEach(s => s.classList.toggle('active', s.id === 'v-' + v));
+  renderView();
+}
+function renderSync() {
+  const el = $('#sync'), t = el.querySelector('span');
+  el.className = 'sync ' + (S.loadError ? 'bad' : rtUp ? 'ok' : 'warn');
+  t.textContent = S.loadError ? 'Offline' : rtUp ? 'Live' : 'Updating every 30 s';
+  const issues = [...E.CHECKS.filter(c => !c.pass).map(c => 'Schedule check failed: ' + c.name), ...E.notes];
+  const ban = $('#banner');
+  ban.hidden = !(S.loadError || issues.length);
+  ban.textContent = S.loadError ? `Cannot reach the score server (${friendly(S.loadError)}). The screen shows the last data loaded${S.loadedAt ? ' at ' + fmtTime(new Date(S.loadedAt)) : ''}.` : issues.join(' ');
+}
+let toastTimer = null;
+// A manual popover sits in the top layer, so the message shows above an open scoring sheet or dialog.
+function toast(text, kind = '') {
+  const t = $('#toast'), pop = typeof t.showPopover === 'function';
+  t.textContent = text; t.className = 'toast ' + kind; t.hidden = false;
+  if (pop) { try { t.hidePopover(); } catch { /* was not open */ } t.showPopover(); } else t.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { if (pop) { try { t.hidePopover(); } catch { /* already closed */ } } else t.hidden = true; }, kind === 'bad' ? 6000 : 3000);
+}
+function renderView() {
+  if (!S.access) return;
+  ({ courts: renderCourts, scores: renderScores, standings: renderStandings, activity: renderActivity, teams: renderTeams, help: () => {} })[S.view]();
+  if (S.ed) renderSheet();
+}
+
+/* ------------------------------------------------------------------ match cards */
+function chip(st) { return `<span class="chip st-${st}">${esc(STATUS_LABEL[st])}</span>`; }
+function sideHtml(m, i) {
+  const code = i ? m.b : m.a, sc = i ? m.sb : m.sa, other = i ? m.sa : m.sb;
+  const won = m.status === 'completed' && sc > other;
+  return `<div class="side${won ? ' won' : ''}${code ? '' : ' tbd'}"><span class="mono">${esc(mono(code))}</span><span class="nm">${esc(sideName(m, i))}</span><span class="gw">${sc ?? ''}</span></div>`;
+}
+function matchCard(m, { cont = false } = {}) {
+  const st = statusOf(m);
+  return `<button type="button" class="mcard st-${st}" data-open="${esc(m.id)}">
+    <div class="mc-top"><span class="court">Court ${m.court}</span>${chip(st)}</div>
+    <div class="mc-meta"><b>${esc(E.CAT[m.cat].name)}</b> · ${esc(m.stage === 'preliminary' ? m.group : E.ROUNDS[m.round])} · ${esc(fmtTime(m.start))}${cont ? ' · continues' : ''}</div>
+    ${sideHtml(m, 0)}${sideHtml(m, 1)}
+    ${m.conflict ? `<div class="mc-foot warn">${esc(m.conflict)}</div>` : ''}</button>`;
+}
+document.addEventListener('click', e => { const b = e.target.closest('[data-open]'); if (b) openSheet(b.dataset.open); });
+
+/* ------------------------------------------------------------------ courts board */
+const SLOTS = E.SCHEDULE.map(r => ({ hhmm: r[0], start: E.slotStart(r[0]) }));
+function currentSlot() {
+  const live = E.MATCHES.filter(m => m.status === 'live').sort(byTime)[0];
+  if (live) return live.slot;
+  const now = Date.now();
+  let k = -1; SLOTS.forEach((s, i) => { if (+s.start <= now) k = i; });
+  if (k >= 0 && now < +E.slotStart(E.TOURNAMENT.bufferEnd)) return k;
+  const open = E.MATCHES.filter(m => m.status !== 'completed').sort(byTime)[0];
+  return open ? open.slot : SLOTS.length - 1;
+}
+$('#slotPick').innerHTML = SLOTS.map((s, i) => `<option value="${i}">${esc(fmtTime(s.start))}</option>`).join('');
+$('#slotPick').addEventListener('change', e => { S.slot = +e.target.value; S.slotPinned = true; renderCourts(); });
+$('#slotPrev').addEventListener('click', () => stepSlot(-1));
+$('#slotNext').addEventListener('click', () => stepSlot(1));
+$('#slotNow').addEventListener('click', () => { S.slotPinned = false; renderCourts(); });
+function stepSlot(d) { S.slot = Math.min(SLOTS.length - 1, Math.max(0, (S.slot ?? currentSlot()) + d)); S.slotPinned = true; renderCourts(); }
+function renderCourts() {
+  if (!S.slotPinned || S.slot === null) S.slot = currentSlot();
+  const s = S.slot, at = +SLOTS[s].start;
+  $('#slotPick').value = String(s);
+  $('#courtsTitle').textContent = `Courts at ${fmtTime(SLOTS[s].start)}`;
+  $('#courts').innerHTML = Array.from({ length: E.TOURNAMENT.courts }, (_, i) => i + 1).map(c => {
+    const m = E.MATCHES.find(x => x.court === c && +x.start <= at && at < +x.end);
+    if (m) return matchCard(m, { cont: m.slot !== s });
+    return `<div class="mcard empty"><div class="mc-top"><span class="court">Court ${c}</span></div><div class="mc-meta">No match this slot</div></div>`;
+  }).join('');
+}
+
+/* ------------------------------------------------------------------ scores list */
+$('#fCat').insertAdjacentHTML('beforeend', E.CATEGORIES.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join(''));
+['#fSearch', '#fCat', '#fStatus'].forEach(id => $(id).addEventListener('input', renderScores));
+function renderScores() {
+  const q = norm($('#fSearch').value.trim()), cat = $('#fCat').value, st = $('#fStatus').value;
+  const text = m => norm([m.id, where(m), m.a, m.b, m.a && label(m.a), m.b && label(m.b), ...(m.a ? E.rosterOf(m.a).players : []), ...(m.b ? E.rosterOf(m.b).players : [])].join(' '));
+  const list = E.MATCHES.filter(m => (!cat || m.cat === cat) && (!st || statusOf(m) === st) && (!q || text(m).includes(q))).sort(byTime);
+  if (!list.length) { $('#scoreList').innerHTML = '<p class="empty-note">No matches found.</p>'; return; }
+  $('#scoreList').innerHTML = SLOTS.map((sl, i) => {
+    const ms = list.filter(m => m.slot === i);
+    return ms.length ? `<h3 class="slot-h">${esc(fmtTime(sl.start))}</h3><div class="mgrid">${ms.map(m => matchCard(m)).join('')}</div>` : '';
+  }).join('');
+}
+
+/* ------------------------------------------------------------------ standings */
+$('#stCat').innerHTML = E.CATEGORIES.map(c => `<button type="button" role="tab" data-cat="${c.id}">${esc(c.name)}</button>`).join('');
+$('#stCat').addEventListener('click', e => { const b = e.target.closest('[data-cat]'); if (b) { S.stCat = b.dataset.cat; renderStandings(); } });
+const pct = v => (Math.round(v * 1000) / 10).toFixed(1).replace(/\.0$/, '') + '%';
+const signed = n => (n > 0 ? '+' + n : String(n));
+function renderStandings() {
+  $$('#stCat button').forEach(b => b.setAttribute('aria-selected', String(b.dataset.cat === S.stCat)));
+  const cat = E.CAT[S.stCat];
+  const groups = cat.groups.map(g => {
+    const s = E.STAND[g.id];
+    const state = s.state === 'confirmed' ? 'Confirmed' : s.state === 'tie' ? 'Tie for a semifinal place · committee decision needed' : s.state === 'provisional' ? 'Provisional' : `${s.done} of ${s.total} matches final`;
+    return `<div class="panel"><div class="st-head"><h3>${esc(g.id)}</h3><span class="chip${s.state === 'confirmed' ? ' st-completed' : s.state === 'tie' ? ' st-review' : ''}">${esc(state)}</span></div>
+      <div class="tbl-wrap"><table class="st"><thead><tr><th>#</th><th class="l">Team</th><th>P</th><th>W</th><th>L</th><th>PE</th><th>PC</th><th>PD</th><th>PQ</th></tr></thead><tbody>
+      ${s.rows.map(r => `<tr class="${r.rank <= s.k ? 'in' : ''}"><td>${r.rank}</td><td class="l"><b>${esc(label(r.code))}</b>${label(r.code) !== r.code ? `<small>${esc(r.code)}</small>` : ''}</td><td>${r.p}</td><td>${r.w}</td><td>${r.l}</td><td>${r.pf}</td><td>${r.pa}</td><td>${signed(r.pf - r.pa)}</td><td>${pct(r.pf + r.pa ? r.pf / (r.pf + r.pa) : 0)}</td></tr>`).join('')}
+      </tbody></table></div><p class="fine">Top ${s.k} reach the semifinals. Ranked by ${esc(E.RANKING.map(k => E.CRITERIA[k].label).join(', then '))}.</p></div>`;
+  }).join('');
+  const po = E.MATCHES.filter(m => m.cat === cat.id && isPlayoff(m)).sort(byTime);
+  $('#standings').innerHTML = groups + `<h3 class="slot-h">Playoffs</h3><div class="mgrid">${po.map(m => matchCard(m)).join('')}</div>`;
+}
+
+/* ------------------------------------------------------------------ activity */
+$('#actReload').addEventListener('click', () => renderActivity(true));
+function descr(r) {
+  if (!r) return 'not started';
+  const sc = r.score_a !== null && r.score_a !== undefined ? ` ${r.score_a}–${r.score_b}` : '';
+  return `${STATUS_LABEL[r.status] || r.status}${sc}${r.teams ? ` (${r.teams.join(' v ')})` : ''}`;
+}
+function teamDescr(t) { return t ? [t.name, (t.players || []).filter(Boolean).join(', ')].filter(Boolean).join(' · ') || 'blank' : 'blank'; }
+function actText(a) {
+  if (a.kind === 'clear') return `Cleared every result (${Array.isArray(a.before) ? a.before.length : 0} matches)`;
+  if (a.kind === 'team') return `${teamDescr(a.before)} → ${teamDescr(a.after)}`;
+  return `${descr(a.before)} → ${descr(a.after)}`;
+}
+async function renderActivity(force = false) {
+  const box = $('#activity');
+  if (force || !S.activity || Date.now() - S.activityAt > 15000) {
+    if (!S.activity) box.innerHTML = '<p class="empty-note">Loading…</p>';
+    const { data, error } = await client.from('dk_activity').select('*').order('id', { ascending: false }).limit(300);
+    if (error) { box.innerHTML = `<p class="empty-note">${esc(friendly(error))}</p>`; return; }
+    S.activity = data; S.activityAt = Date.now();
+  }
+  if (S.view !== 'activity') return;
+  box.innerHTML = S.activity.length ? `<div class="tbl-wrap"><table class="act"><thead><tr><th>Time</th><th>By</th><th>What</th><th class="l">Change</th><th class="l">Reason</th></tr></thead><tbody>
+    ${S.activity.map(a => `<tr><td>${esc(fmtStamp(new Date(a.at)))}</td><td>${esc(a.actor)}</td><td>${esc(a.ref || '')}</td><td class="l">${esc(actText(a))}</td><td class="l">${esc(a.reason || '')}</td></tr>`).join('')}
+    </tbody></table></div>` : '<p class="empty-note">Nothing recorded yet.</p>';
+}
+$('#actClear').addEventListener('click', async () => {
+  const r = await ask({ title: 'Clear every result?', text: 'Removes every score from Match Control and the player portal at once. Team names and players stay. The cleared results stay in this log. Download a backup first if you may need them.',
+    extra: '<label class="field"><span>Type RESET to confirm</span><input id="askConfirm" autocomplete="off"></label>', reason: 'required', ok: 'Clear every result', danger: true,
+    validate: () => ($('#askConfirm').value.trim() === 'RESET' ? '' : 'Type RESET to confirm.') });
+  if (!r) return;
+  const { data, error } = await client.rpc('dk_clear_results_v1', { p_confirm: 'RESET', p_reason: r.reason });
+  if (error) { toast(friendly(error), 'bad'); return; }
+  toast(`Cleared ${data} results.`);
+  await load(); renderActivity(true);
+});
+
+/* ------------------------------------------------------------------ teams */
+$('#tSearch').addEventListener('input', renderTeams);
+const playerCount = code => E.CAT[E.TEAM[code].cat].players;
+const hasPlayed = code => E.MATCHES.some(m => (m.a === code || m.b === code) && m.status !== 'scheduled');
+function renderTeams() {
+  const q = norm($('#tSearch').value.trim());
+  $('#teams').innerHTML = E.GROUPS.map(g => {
+    const ts = E.TEAMS.filter(t => t.group === g.id && (!q || norm([t.code, label(t.code), ...E.rosterOf(t.code).players].join(' ')).includes(q)));
+    if (!ts.length) return '';
+    return `<h3 class="slot-h">${esc(g.id)}</h3><div class="mgrid">${ts.map(t => {
+      const r = E.rosterOf(t.code);
+      return `<div class="tcard"><div class="mc-top"><span class="court">${esc(t.code)}</span><button type="button" class="btn small" data-edit-team="${esc(t.code)}">Edit</button></div>
+        <b class="tname">${esc(r.name || (r.players.length ? '' : 'Not registered yet'))}</b>
+        <ul class="plist">${r.players.map(p => `<li>${esc(p)}</li>`).join('') || `<li class="muted">${playerCount(t.code)} players needed</li>`}</ul></div>`;
+    }).join('')}</div>`;
+  }).join('') || '<p class="empty-note">No teams found.</p>';
+}
+document.addEventListener('click', e => { const b = e.target.closest('[data-edit-team]'); if (b) editTeam(b.dataset.editTeam); });
+async function editTeam(code) {
+  const row = S.teams.get(code), n = playerCount(code), cur = Array.from({ length: n }, (_, i) => (row && row.players[i]) || '');
+  const played = hasPlayed(code);
+  const r = await ask({ title: `${code} · ${E.CAT[E.TEAM[code].cat].name}`, text: played ? 'This team has played. Correct the spelling only; do not swap players.' : `Fill in all ${n} players, or leave all blank.`,
+    extra: `<label class="field"><span>Team name (optional)</span><input id="tmName" maxlength="80" autocomplete="off" value="${esc((row && row.name) || '')}"></label>
+      <div class="pgrid">${cur.map((p, i) => `<label class="field"><span>Player ${i + 1}</span><input data-player maxlength="80" autocomplete="off" value="${esc(p)}"></label>`).join('')}</div>`,
+    reason: played ? 'required' : 'optional', ok: 'Save team',
+    validate: () => {
+      const ps = $$('[data-player]').map(x => x.value.trim()), filled = ps.filter(Boolean).length;
+      if (filled && filled !== n) return `Fill in all ${n} players, or leave all blank.`;
+      if ([...ps, $('#tmName').value].some(x => /[<>]/.test(x))) return 'Names cannot contain < or >.';
+      return '';
+    },
+    collect: () => ({ name: $('#tmName').value.trim(), players: $$('[data-player]').map(x => x.value.trim()) }) });
+  if (!r) return;
+  const { data, error } = await client.rpc('dk_save_team_v1', { p_code: code, p_name: r.data.name, p_players: r.data.players, p_version: row ? row.version : 0, p_reason: r.reason || null });
+  if (error) { toast(friendly(error), 'bad'); if (/DK_CONFLICT/.test(error.message)) load({ quiet: true }); return; }
+  S.teams.set(code, data); compute(); renderView(); S.activityAt = 0;
+  toast(`Saved ${code}.`);
+}
+
+/* ------------------------------------------------------------------ scoring sheet */
+const sheetDlg = $('#scorer');
+sheetDlg.addEventListener('close', () => { S.ed = null; });
+sheetDlg.addEventListener('click', e => { if (e.target === sheetDlg) closeSheet(); });
+function closeSheet() { if (S.ed && S.ed.dirty) flush(); sheetDlg.close(); }
+
+function edFromRow(id) {
+  const m = E.MATCH[id], row = S.rows.get(id);
+  return { id, version: row ? row.version : 0, status: row ? row.status : 'scheduled',
+    a: row && row.score_a !== null ? row.score_a : 0, b: row && row.score_b !== null ? row.score_b : 0,
+    picks: m.stage === 'semifinal' ? [m.a || '', m.b || ''] : null,
+    decision: (row && row.decision && row.decision.note) || '', dirty: false, saving: false, again: false, timer: null };
+}
+function openSheet(id) {
+  if (!E.MATCH[id]) return;
+  S.ed = edFromRow(id);
+  renderSheet();
+  if (!sheetDlg.open) sheetDlg.showModal();
+}
+// After a reload or a push from another screen: take the server's version unless this screen has unsaved taps.
+function syncEditor() {
+  const ed = S.ed; if (!ed || ed.dirty || ed.saving) return;
+  const row = S.rows.get(ed.id), v = row ? row.version : 0;
+  if (v !== ed.version || (row ? row.status : 'scheduled') !== ed.status) { const picks = ed.picks; S.ed = edFromRow(ed.id); if (picks && E.MATCH[ed.id].stage === 'semifinal' && !(row && row.teams)) S.ed.picks = picks; }
+}
+
+// The two teams this match will be saved with: semifinals from the picks, medal matches from the semifinal results.
+function teamsFor(m, ed) {
+  if (m.stage === 'semifinal') return ed.picks;
+  if (m.stage === 'bronze' || m.stage === 'championship') {
+    const pick = m.stage === 'bronze' ? E.loser : E.winner;
+    return [pick(E.MATCH[`${m.cat}-SF1`]), pick(E.MATCH[`${m.cat}-SF2`])];
+  }
+  return null;
+}
+function teamsProblem(m, ed) {
+  if (!isPlayoff(m)) return '';
+  const t = teamsFor(m, ed);
+  if (m.stage !== 'semifinal') return t.every(Boolean) ? '' : 'Both semifinals must be final before this match can start.';
+  if (!t.every(Boolean)) return 'Choose both semifinal teams.';
+  if (t[0] === t[1]) return 'The two semifinal teams must be different.';
+  const p = E.sfEligibility(m, t); if (p) return `These teams cannot play ${m.id}: ${p}.`;
+  const other = E.MATCH[`${m.cat}-${m.round === 'SF1' ? 'SF2' : 'SF1'}`];
+  const dup = other && other.explicit && !other.conflict && t.find(c => c === other.a || c === other.b);
+  if (dup) return `${dup} is already in ${other.id}. A team plays only one semifinal.`;
+  if (E.needsDecision(m) && !ed.decision.trim()) return 'These semifinal teams involve a tie: write down the committee decision.';
+  return '';
+}
+
+function renderSheet() {
+  const ed = S.ed; if (!ed) return;
+  const m = E.MATCH[ed.id], st = ed.status, live = st === 'live', fin = st === 'completed', rule = ruleOf(m);
+  const t = isPlayoff(m) ? teamsFor(m, ed) : [m.a, m.b];
+  const nm = i => (t && t[i] ? label(t[i]) : E.placeholder(m, i));
+  const sub = i => { const c = t && t[i]; if (!c) return ''; const r = E.rosterOf(c); return [c !== nm(i) ? c : '', r.name ? r.players.join(', ') : ''].filter(Boolean).join(' · '); };
+  const scoreOf = i => (i ? ed.b : ed.a), win = i => fin && scoreOf(i) > scoreOf(1 - i);
+  const prob = teamsProblem(m, ed);
+  let picker = '';
+  if (m.stage === 'semifinal') {
+    const sel = i => {
+      const [gid, n] = m.seeds[i], el = E.eligibleFor(gid, n), cur = ed.picks[i];
+      const opts = [...new Set([...(el || []), ...(cur ? [cur] : [])])];
+      // Teams are chosen before the start; to change them later, put the match back to not started.
+      return `<label class="field"><span>${esc(gid)} #${n}${el && el.length > 1 ? ' · tie' : ''}</span><select class="control" data-pick="${i}"${st !== 'scheduled' || !el ? ' disabled' : ''}>
+        <option value="">${el ? 'Choose…' : 'Group not complete'}</option>${opts.map(c => `<option value="${esc(c)}"${cur === c ? ' selected' : ''}>${esc(c)}${label(c) !== c ? ' · ' + esc(label(c)) : ''}${el && el.includes(c) ? '' : ' (not eligible now)'}</option>`).join('')}</select></label>`;
+    };
+    picker = `<section><h3>Semifinal teams</h3><div class="pick-row">${sel(0)}${sel(1)}</div>
+      <label class="field"><span>Committee decision${E.needsDecision(m) ? ' (required: tie)' : ' (only for a tie)'}</span><input class="control" id="edDecision" maxlength="200" placeholder="Who approved these teams, and when" value="${esc(ed.decision)}"${st !== 'scheduled' ? ' disabled' : ''}></label></section>`;
+  } else if (isPlayoff(m)) {
+    picker = `<p class="muted small">Teams come from the ${esc(E.CAT[m.cat].name)} semifinal results.</p>`;
+  }
+  const side = i => `<div class="team${win(i) ? ' won' : ''}"><span class="mono big">${esc(mono(t && t[i]))}</span>
+      <div><b>${esc(nm(i))}</b><small>${esc(sub(i))}</small></div>
+      ${live ? `<button type="button" class="pad minus" data-pt="${i}" data-d="-1" aria-label="Take a point from ${esc(nm(i))}">−</button>` : ''}
+      <input class="gw-in" type="number" inputmode="numeric" min="0" max="99" data-score="${i}" value="${scoreOf(i)}" aria-label="Score for ${esc(nm(i))}"${live ? '' : ' disabled'}>
+      ${live ? `<button type="button" class="pad plus" data-pt="${i}" data-d="1" aria-label="Point for ${esc(nm(i))}">+</button>` : ''}</div>`;
+  const saveNote = ed.saving ? 'Saving…' : ed.dirty ? 'Unsaved…' : live ? 'Saved' : '';
+  $('#scSheet').innerHTML = `<div class="sh-head"><div><p class="eyebrow">${esc(fmtTime(m.start))} · Court ${m.court} · ${esc(where(m))}</p><h2 id="scTitle">${esc(m.id)}</h2></div>${chip(statusOf(m) === 'review' ? 'review' : st)}<button type="button" class="x" id="scClose" aria-label="Close">✕</button></div>
+    ${m.conflict ? `<div class="panel warn">Needs review: ${esc(m.conflict)}</div>` : ''}
+    ${picker}
+    <section><h3>Score <small>${esc(rule.text)}</small></h3><div class="board">${side(0)}${side(1)}</div><p class="save-note" aria-live="polite">${esc(saveNote)}</p></section>
+    ${prob && !fin ? `<p class="form-error">${esc(prob)}</p>` : ''}
+    <section class="sh-actions">
+      ${st === 'scheduled' ? `<button type="button" class="btn primary big block" id="edStart"${prob ? ' disabled' : ''}>Start match</button>${m.stage === 'semifinal' ? `<button type="button" class="btn block" id="edSaveTeams"${prob ? ' disabled' : ''}>Save teams only</button>` : ''}${S.rows.has(m.id) ? '<button type="button" class="btn ghost block" id="edUnstart">Clear saved teams</button>' : ''}` : ''}
+      ${live ? `<button type="button" class="btn primary big block" id="edFinal">Confirm final</button><button type="button" class="btn ghost block" id="edUnstart">Back to not started</button>` : ''}
+      ${fin ? `<p class="muted small">Final results are locked. Reopen to correct the score; the reason is kept in Activity.</p><button type="button" class="btn danger block" id="edReopen">Reopen…</button>` : ''}
+    </section>`;
+  const on = (sel, ev, fn) => { const el = $(sel, $('#scSheet')); if (el) el.addEventListener(ev, fn); };
+  on('#scClose', 'click', closeSheet);
+  $$('[data-pt]', $('#scSheet')).forEach(b => b.addEventListener('click', () => tap(+b.dataset.pt, +b.dataset.d)));
+  $$('[data-score]', $('#scSheet')).forEach(inp => inp.addEventListener('change', () => {
+    const v = inp.value.trim(); if (!/^\d{1,2}$/.test(v)) { toast('Scores are whole numbers from 0 to 99.', 'bad'); renderSheet(); return; }
+    ed[+inp.dataset.score ? 'b' : 'a'] = +v; ed.dirty = true; queueFlush();
+  }));
+  $$('[data-pick]', $('#scSheet')).forEach(s => s.addEventListener('change', () => { ed.picks[+s.dataset.pick] = s.value; renderSheet(); }));
+  on('#edDecision', 'input', e => { ed.decision = e.target.value; });
+  on('#edDecision', 'change', () => renderSheet());
+  on('#edStart', 'click', startMatch);
+  on('#edSaveTeams', 'click', () => save({ status: 'scheduled' }, 'Semifinal teams saved.'));
+  on('#edUnstart', 'click', unstart);
+  on('#edFinal', 'click', confirmFinal);
+  on('#edReopen', 'click', reopen);
+}
+
+function tap(i, d) {
+  const ed = S.ed; if (!ed || ed.status !== 'live') return;
+  const k = i ? 'b' : 'a', v = ed[k] + d;
+  if (v < 0 || v > 99) return;
+  ed[k] = v; ed.dirty = true; renderSheet(); queueFlush();
+}
+function queueFlush() { const ed = S.ed; clearTimeout(ed.timer); ed.timer = setTimeout(flush, 600); renderSheet(); }
+async function flush() {
+  const ed = S.ed; if (!ed || !ed.dirty) return;
+  if (ed.saving) { ed.again = true; return; }
+  clearTimeout(ed.timer);
+  ed.dirty = false;
+  const ok = await save({ status: 'live' }, null, ed);
+  if (!ok) return;
+  if (ed.again) { ed.again = false; if (ed.dirty) flush(); }
+}
+
+// One call to dk_save_result_v1 with the sheet's score and teams. Returns true when saved.
+async function save({ status, reason = null }, done, ed = S.ed) {
+  if (!ed) return false;
+  // Medal teams are recorded only once the match starts; semifinal teams can be saved before it.
+  const m = E.MATCH[ed.id], teams = isPlayoff(m) && (status !== 'scheduled' || m.stage === 'semifinal') ? teamsFor(m, ed) : null;
+  ed.saving = true; renderSheet();
+  const { data, error } = await client.rpc('dk_save_result_v1', {
+    p_match: ed.id, p_status: status, p_score: status === 'scheduled' ? null : [ed.a, ed.b],
+    p_teams: teams && teams.every(Boolean) ? teams : null, p_decision: m.stage === 'semifinal' ? ed.decision : null,
+    p_version: ed.version, p_reason: reason });
+  ed.saving = false;
+  if (error) {
+    toast(friendly(error), 'bad');
+    if (/DK_CONFLICT/.test(error.message)) { ed.dirty = false; S.ed = null; await load({ quiet: true }); if (sheetDlg.open) openSheet(ed.id); }
+    else { ed.dirty = true; renderSheet(); }
+    return false;
+  }
+  if (data) S.rows.set(ed.id, data); else S.rows.delete(ed.id);
+  ed.version = data ? data.version : 0; ed.status = data ? data.status : 'scheduled';
+  compute(); renderView(); S.activityAt = 0;
+  if (done) toast(done);
+  return true;
+}
+async function startMatch() {
+  const m = E.MATCH[S.ed.id], prob = teamsProblem(m, S.ed);
+  if (prob) { toast(prob, 'bad'); return; }
+  S.ed.a = 0; S.ed.b = 0;
+  await save({ status: 'live' }, `${m.id} is live.`);
+}
+async function unstart() {
+  const ed = S.ed, m = E.MATCH[ed.id];
+  const r = await ask({ title: `Reset ${m.id}?`, text: ed.status === 'live' ? `Removes the live score (${ed.a}–${ed.b}) and shows the match as not started.` : 'Removes the saved semifinal teams.', reason: 'optional', ok: 'Reset', danger: true });
+  if (!r) return;
+  clearTimeout(ed.timer); ed.dirty = false;
+  const keep = ed.picks; ed.picks = ed.picks ? ['', ''] : null;
+  const ok = await save({ status: 'scheduled', reason: r.reason || null }, `${m.id} is back to not started.`);
+  if (!ok && keep) ed.picks = keep;
+  if (ok && keep && S.ed) { const fresh = E.MATCH[m.id]; S.ed.picks = [fresh.a || '', fresh.b || '']; }
+  if (ok) renderSheet();
+}
+async function confirmFinal() {
+  const ed = S.ed, m = E.MATCH[ed.id];
+  if (ed.saving) { toast('Still saving the last point. Try again in a moment.'); return; }
+  if (ed.a === ed.b) { toast('A final cannot be a tie.', 'bad'); return; }
+  const prob = teamsProblem(m, ed); if (prob) { toast(prob, 'bad'); return; }
+  const rule = ruleOf(m), w = Math.max(ed.a, ed.b), l = Math.min(ed.a, ed.b), odd = !rule.ok(w, l);
+  const t = isPlayoff(m) ? teamsFor(m, ed) : [m.a, m.b];
+  const r = await ask({ title: 'Confirm final?', reason: false, ok: 'Confirm final',
+    text: `${label(t[0])} ${ed.a} – ${ed.b} ${label(t[1])}. Standings and the player portal update at once.`,
+    extra: odd ? `<p class="panel warn">This score does not fit “${esc(rule.text)}”. Save it only if it is correct, for example a forfeit or an injury.</p><label class="check"><input type="checkbox" id="askOdd"> The score is correct</label>` : '',
+    validate: () => (odd && !$('#askOdd').checked ? 'Tick “The score is correct” or cancel and fix the score.' : '') });
+  if (!r) return;
+  clearTimeout(ed.timer); ed.dirty = false;
+  await save({ status: 'completed' }, `${m.id} is final: ${ed.a}–${ed.b}.`);
+}
+async function reopen() {
+  const ed = S.ed, m = E.MATCH[ed.id];
+  const r = await ask({ title: `Reopen ${m.id}?`, text: `The final ${ed.a}–${ed.b} goes back to Live so you can correct it. Standings stop counting it until you confirm it again.`, reason: 'required', ok: 'Reopen', danger: true });
+  if (!r) return;
+  await save({ status: 'live', reason: r.reason }, `${m.id} reopened.`);
+}
+
+/* ------------------------------------------------------------------ ask dialog */
+let askState = null;
+function ask({ title, text, extra = '', reason = false, ok = 'OK', danger = false, validate = null, collect = null }) {
+  return new Promise(resolve => {
+    $('#askTitle').textContent = title; $('#askText').textContent = text || ''; $('#askExtra').innerHTML = extra;
+    $('#askReasonWrap').hidden = !reason; $('#askReason').value = '';
+    $('#askReasonLabel').textContent = reason === 'required' ? 'Reason (required, kept in the activity log)' : 'Reason (optional, kept in the activity log)';
+    $('#askError').hidden = true; $('#askOk').textContent = ok; $('#askOk').className = 'btn ' + (danger ? 'danger solid' : 'primary');
+    askState = { resolve, reason, validate, collect };
+    $('#askDlg').showModal();
+    const first = $('#askExtra input, #askExtra select') || (reason ? $('#askReason') : $('#askOk')); if (first) first.focus();
+  });
+}
+function askDone(v) { const s = askState; askState = null; if ($('#askDlg').open) $('#askDlg').close(); if (s) s.resolve(v); }
+$('#askCancel').addEventListener('click', () => askDone(null));
+$('#askDlg').addEventListener('cancel', e => { e.preventDefault(); askDone(null); });
+$('#askForm').addEventListener('submit', e => {
+  e.preventDefault(); if (!askState) return;
+  const reason = $('#askReason').value.trim(), err = (askState.reason === 'required' && !reason) ? 'Give a reason.' : askState.validate ? askState.validate() : '';
+  if (err) { $('#askError').textContent = err; $('#askError').hidden = false; return; }
+  askDone({ reason, data: askState.collect ? askState.collect() : null });
+});
+
+/* ------------------------------------------------------------------ backup (loads into the offline Admin: Matches → Import) */
+function sortKeys(v) { return Array.isArray(v) ? v.map(sortKeys) : v && typeof v === 'object' ? Object.fromEntries(Object.keys(v).sort().map(k => [k, sortKeys(v[k])])) : v; }
+function hashResults(r) { const t = JSON.stringify(sortKeys(r || {})); let h = 2166136261; for (let i = 0; i < t.length; i++) { h ^= t.charCodeAt(i); h = Math.imul(h, 16777619); } return (h >>> 0).toString(16).padStart(8, '0'); }
+function manilaIso(d = new Date()) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-CA', { timeZone: TZ, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).formatToParts(d).map(x => [x.type, x.value]));
+  return `${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:${p.second}+08:00`;
+}
+$('#backupBtn').addEventListener('click', async () => {
+  await load({ quiet: true });
+  if (S.loadError) { toast('Cannot reach the score server, so the backup would be out of date. Try again when Live is green.', 'bad'); return; }
+  const { results } = compute(), rosterOverrides = {};
+  for (const t of S.teams.values()) {
+    const n = playerCount(t.code), players = Array.from({ length: n }, (_, i) => t.players[i] || '');
+    rosterOverrides[t.code] = t.name ? { name: t.name, players } : { players };
+  }
+  const now = manilaIso(), revision = Math.max(1, [...S.rows.values(), ...S.teams.values()].reduce((s, r) => s + r.version, 0));
+  const file = { version: 2, event: EVENT_ID, revision, savedAt: now, publishedAt: null, publication: null, results, rosterOverrides,
+    history: [], exportedAt: now, source: 'qourtsadmin', hash: hashResults(results), rosterHash: hashResults(rosterOverrides) };
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([JSON.stringify(file, null, 2)], { type: 'application/json' }));
+  a.download = `dinkabalen-2026-dec5-backup-${now.slice(0, 16).replace(/[-:]/g, '').replace('T', '-')}.json`;
+  document.body.append(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+  toast('Backup downloaded.');
+});
+
+/* ------------------------------------------------------------------ boot */
+async function boot() {
+  gate('Connecting…', 'Checking your sign-in with the score server.');
+  const { data, error } = await client.auth.getSession();
+  if (error) { gate('Score server unavailable', friendly(error), { retry: true }); return; }
+  if (!data.session) { show('signin'); $('#siEmail').focus(); return; }
+  await enter(data.session);
+}
+setInterval(() => { if (S.access && S.view === 'courts' && !S.slotPinned) renderCourts(); }, 60000);
+boot();
+})();
